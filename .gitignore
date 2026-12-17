@@ -1,0 +1,7 @@
+MotionSense/
+converted/
+recordings/
+artifacts/
+results/
+__pycache__/
+.ipynb_checkpoints/
