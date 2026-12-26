@@ -76,10 +76,56 @@ def extract_features(W):
     return np.concatenate([C.mean(1), C.std(1), C.min(1), C.max(1)], axis=1)
 
 
+def my_features_v1(W):
+    """Baseline (52) + 33 movement features built around gravity, rhythm and frequency = 85 features.
+    Everything is inside this one function, so the saved-model fingerprint covers all of it. Do not edit after saving."""
+    W = np.asarray(W, dtype=np.float32)
+    n, T = W.shape[:2]
+    eps = 1e-6
+    base = extract_features(W)
+
+    g, rot, acc = W[:, :, 3:6], W[:, :, 6:9], W[:, :, 9:12]
+    up = g / (np.linalg.norm(g, axis=2, keepdims=True) + eps)
+    vert = (acc * up).sum(2)                                        # acceleration along gravity (real up/down)
+    horiz = np.linalg.norm(acc - vert[:, :, None] * up, axis=2)     # what is left: forward/sideways
+    turn = np.linalg.norm(rot, axis=2)                              # leg swing speed
+
+    feats = []
+    # 1) Shape of each movement signal: spread, percentiles, asymmetry, jerk (9 x 2 + 1 = 19)
+    for s in (vert, horiz):
+        c = s - s.mean(1, keepdims=True)
+        sd = s.std(1)
+        p10, p25, p75, p90 = np.percentile(s, [10, 25, 75, 90], axis=1)
+        jerk = np.diff(s, axis=1)
+        feats += [sd, p10, p25, p75, p90, (c ** 3).mean(1) / (sd ** 3 + 1e-4),
+                  (c ** 4).mean(1) / (sd ** 4 + 1e-4), jerk.std(1), np.abs(jerk).max(1)]
+    feats.append(vert.std(1) / (horiz.std(1) + 0.01))               # more vertical or more forward?
+
+    # 2) Frequency content of the vertical and leg-swing signals (5 x 2 = 10)
+    freqs = np.fft.rfftfreq(T, 1 / FS)
+    for s in (vert, turn):
+        c = (s - s.mean(1, keepdims=True)) * np.hanning(T)
+        P = np.abs(np.fft.rfft(c, axis=1)) ** 2
+        tot = P[:, 1:].sum(1) + 1e-3
+        feats += [freqs[1 + P[:, 1:].argmax(1)]]                    # strongest rhythm (Hz)
+        feats += [P[:, (freqs >= lo) & (freqs < hi)].sum(1) / tot for lo, hi in ((0.3, 1.5), (1.5, 3), (3, 6), (6, 15))]
+
+    # 3) Rhythm: how strongly the vertical signal repeats, and after how long (2)
+    c = vert - vert.mean(1, keepdims=True)
+    ac = np.fft.irfft(np.abs(np.fft.rfft(c, 2 * T, axis=1)) ** 2, axis=1)[:, :T]
+    ac = ac / (ac[:, :1] + 1e-3)
+    lag = ac[:, 15:65]                                              # 0.3 s to 1.3 s
+    feats += [lag.max(1), (15 + lag.argmax(1)) / FS]
+
+    # 4) Thigh angle: total swing range of the tilt in the window (2)
+    feats += [np.ptp(up[:, :, 1], axis=1), np.ptp(up[:, :, 2], axis=1)]
+    return np.nan_to_num(np.concatenate([base, np.stack(feats, 1).astype(np.float32)], axis=1))
+
+
 # Feature functions by versioned name. Saved models store this name and a fingerprint of the function's code,
 # so a model cannot silently receive different features. Never edit a function after saving a model with it:
 # add your new version under a new name (e.g. "my_features_v2"). Keep your functions in this file.
-FEATURE_SETS = {"baseline_v1": extract_features}
+FEATURE_SETS = {"baseline_v1": extract_features, "my_features_v1": my_features_v1}
 
 
 def feature_fingerprint(name):
@@ -144,18 +190,6 @@ def measure(path, W, repeats=200, warmup=20):
             "machine": f"{platform.machine()}, {os.cpu_count()} CPUs, Python {platform.python_version()}"}
 
 
-if __name__ == "__main__":
-    import argparse
-    ap = argparse.ArgumentParser(description="Predict converted recordings with a saved model.")
-    ap.add_argument("model"); ap.add_argument("data_dir"); ap.add_argument("out_csv")
-    ap.add_argument("--proba", action="store_true", help="add one probability column per class")
-    a = ap.parse_args()
-    model = load_model(a.model)
-    W, y, groups, meta = make_windows(load_recordings(a.data_dir, "local"))
-    export_predictions(a.out_csv, meta, predict(model, W), model, predict(model, W, proba=True) if a.proba else None)
-    print(f"{len(W)} windows -> {a.out_csv} (model {model['model_id']})")
-
-
 def movement_v2(W):
     """baseline_v1 (52 features) + 48 features: acceleration along/across gravity, magnitudes,
     percentiles, jerk, dominant frequency and the share of energy in four frequency bands."""
@@ -176,3 +210,15 @@ def movement_v2(W):
     return np.concatenate([extract_features(W)] + feats, axis=1).astype(np.float32)
 
 FEATURE_SETS["movement_v2"] = movement_v2
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Predict converted recordings with a saved model.")
+    ap.add_argument("model"); ap.add_argument("data_dir"); ap.add_argument("out_csv")
+    ap.add_argument("--proba", action="store_true", help="add one probability column per class")
+    a = ap.parse_args()
+    model = load_model(a.model)
+    W, y, groups, meta = make_windows(load_recordings(a.data_dir, "local"))
+    export_predictions(a.out_csv, meta, predict(model, W), model, predict(model, W, proba=True) if a.proba else None)
+    print(f"{len(W)} windows -> {a.out_csv} (model {model['model_id']})")
