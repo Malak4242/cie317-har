@@ -154,3 +154,25 @@ if __name__ == "__main__":
     W, y, groups, meta = make_windows(load_recordings(a.data_dir, "local"))
     export_predictions(a.out_csv, meta, predict(model, W), model, predict(model, W, proba=True) if a.proba else None)
     print(f"{len(W)} windows -> {a.out_csv} (model {model['model_id']})")
+
+
+def movement_v2(W):
+    """baseline_v1 (52 features) + 48 features: acceleration along/across gravity, magnitudes,
+    percentiles, jerk, dominant frequency and the share of energy in four frequency bands."""
+    W = np.asarray(W, dtype=np.float32)
+    g, a = W[:, :, 3:6], W[:, :, 9:12]
+    vert = (a * g).sum(2)                                              # acceleration along gravity
+    horiz = np.sqrt(np.maximum((a ** 2).sum(2) - vert ** 2, 0))        # acceleration across gravity
+    sig = np.stack([vert, horiz, np.linalg.norm(a, axis=2), np.linalg.norm(W[:, :, 6:9], axis=2)], axis=2)
+    freqs = np.fft.rfftfreq(sig.shape[1], d=1 / 50)
+    spec = np.abs(np.fft.rfft(sig - sig.mean(1, keepdims=True), axis=1)) ** 2
+    total = spec[:, 1:].sum(1) + 1e-9
+    feats = [sig.mean(1), sig.std(1), sig.min(1), sig.max(1),
+             np.percentile(sig, 25, axis=1), np.percentile(sig, 75, axis=1),
+             np.abs(np.diff(sig, axis=1)).mean(1),
+             freqs[spec[:, 1:].argmax(1) + 1]]
+    for lo, hi in [(0.4, 1.5), (1.5, 2.5), (2.5, 4), (4, 10)]:
+        feats.append(spec[:, (freqs >= lo) & (freqs < hi)].sum(1) / total)
+    return np.concatenate([extract_features(W)] + feats, axis=1).astype(np.float32)
+
+FEATURE_SETS["movement_v2"] = movement_v2
